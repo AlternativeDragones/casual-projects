@@ -1,6 +1,9 @@
 from __future__ import annotations
 import argparse
 import json
+import os
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from getpass import getpass
@@ -50,11 +53,16 @@ class VaultStore:
     def _decrypt(self, token: bytes, key: bytes) -> bytes:
         return Fernet(key).decrypt(token)
 
+    def _read_master(self, prompt: str, env_var: Optional[str] = None) -> str:
+        if env_var and os.environ.get(env_var):
+            return os.environ[env_var]
+        return getpass(prompt)
+
     def init(self) -> None:
         if self.data_file.exists():
             raise SystemExit("Archivio già esistente")
         self._ensure_salt()
-        pw = getpass("Master password: ")
+        pw = self._read_master("Master password: ", "VAULT_PASSWORD")
         if not pw:
             raise SystemExit("Master password vuota")
         self._key = self._derive_key(pw, self.salt_file.read_bytes())
@@ -66,7 +74,7 @@ class VaultStore:
             return self._key
         if not self.salt_file.exists():
             raise SystemExit("Archivio non inizializzato")
-        pw = getpass("Master password: ")
+        pw = self._read_master("Master password: ", "VAULT_PASSWORD")
         if not pw:
             raise SystemExit("Master password vuota")
         self._key = self._derive_key(pw, self.salt_file.read_bytes())
@@ -116,8 +124,8 @@ class VaultStore:
 
     def change_password(self) -> None:
         self.load()
-        old = self._load_key()
-        new_pw = getpass("Nuova master password: ")
+        _ = self._load_key()
+        new_pw = self._read_master("Nuova master password: ", "VAULT_PASSWORD_NEW")
         if not new_pw:
             raise SystemExit("Master password vuota")
         salt = self._ensure_salt()
@@ -129,8 +137,9 @@ class VaultStore:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="vault")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(prog="vault", add_help=True)
+    p.add_argument("--base", type=Path)
+    sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("init")
     s = sub.add_parser("add")
     s.add_argument("--name", required=True)
@@ -144,11 +153,31 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("delete")
     s.add_argument("--name", required=True)
     s = sub.add_parser("passwd")
+    s = sub.add_parser("examples")
+    s = sub.add_parser("test")
     return p
 
 
+def print_examples() -> None:
+    ex = [
+        "python vault.py init",
+        "VAULT_PASSWORD=secret python vault.py init",
+        "python vault.py add --name sito --username user --password pass",
+        "python vault.py list",
+        "python vault.py get --name sito",
+        "python vault.py delete --name sito",
+        "VAULT_PASSWORD=old VAULT_PASSWORD_NEW=new python vault.py passwd",
+    ]
+    for e in ex:
+        print(e)
+
+
 def run(args: argparse.Namespace) -> None:
-    st = VaultStore()
+    base = args.base if args.base else None
+    st = VaultStore(base=base)
+    if args.cmd is None:
+        print_examples()
+        return
     if args.cmd == "init":
         st.init()
         print("OK")
@@ -173,11 +202,42 @@ def run(args: argparse.Namespace) -> None:
         st.change_password()
         print("OK")
         return
+    if args.cmd == "examples":
+        print_examples()
+        return
+    if args.cmd == "test":
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["VAULT_PASSWORD"] = "a"
+            os.environ["VAULT_PASSWORD_NEW"] = "b"
+            tbase = Path(td)
+            t = VaultStore(base=tbase)
+            t.init()
+            t.add(Credential(name="n1", username="u1", password="p1"))
+            t.add(Credential(name="n2", username="u2", password="p2"))
+            ls = t.list()
+            assert [c.name for c in ls] == ["n1", "n2"]
+            g = t.get("n1")
+            assert g.username == "u1" and g.password == "p1"
+            t.delete("n2")
+            assert [c.name for c in t.list()] == ["n1"]
+            t.change_password()
+            t2 = VaultStore(base=tbase)
+            os.environ["VAULT_PASSWORD"] = "b"
+            assert t2.list()[0].name == "n1"
+            print("TESTS OK")
+        return
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     parser = build_parser()
-    args = parser.parse_args()
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        parser.print_help()
+        print()
+        print_examples()
+        return
+    args = parser.parse_args(argv)
     run(args)
 
 
